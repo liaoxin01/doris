@@ -32,12 +32,14 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <initializer_list>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -298,7 +300,50 @@ static inline void check_recycle_task(const std::string& instance_id, const std:
     return;
 }
 
-Recycler::Recycler(std::shared_ptr<TxnKv> txn_kv) : txn_kv_(std::move(txn_kv)) {
+struct Recycler::PendingWork {
+    using Request = std::pair<std::string, RecycleWork>;
+    using Time = steady_clock::time_point;
+
+    bool empty() const { return ordered.empty(); }
+    Time first_due() const { return ordered.begin()->first; }
+
+    void insert(Time due, const Request& work) {
+        if (queued.insert(work).second) {
+            ordered.emplace(due, work);
+        }
+    }
+
+    Request pop() {
+        auto first = ordered.extract(ordered.begin());
+        auto request = std::move(first.mapped());
+        queued.erase(request);
+        return request;
+    }
+
+    std::set<Request> queued;
+    std::multimap<Time, Request> ordered;
+};
+
+struct Recycler::ActiveWork {
+    // Caller holds mutex. It also serializes lease renewal with worker exit.
+    void request_stop() {
+        stop_requested = true;
+        if (worker) {
+            worker->stop();
+        }
+    }
+
+    std::mutex mutex;
+    bool stop_requested = false;
+    bool exited = false;
+    std::optional<RecyclerLease> lease;
+    std::shared_ptr<InstanceRecycler> worker;
+};
+
+Recycler::Recycler(std::shared_ptr<TxnKv> txn_kv)
+        : txn_kv_(std::move(txn_kv)),
+          regular_queue_(std::make_unique<PendingWork>()),
+          packed_queue_(std::make_unique<PendingWork>()) {
     ip_port_ = std::string(butil::my_ip_cstr()) + ":" + std::to_string(config::brpc_listen_port);
 
     auto s3_producer_pool = std::make_shared<SimpleThreadPool>(config::recycle_pool_parallelism,
@@ -325,175 +370,244 @@ Recycler::~Recycler() {
     }
 }
 
+void Recycler::enqueue_recycle_work(const std::string& id, RecycleWork work,
+                                    steady_clock::time_point due) {
+    {
+        std::lock_guard lock(mtx_);
+        if (stopped()) {
+            return;
+        }
+        auto& queue = work == RecycleWork::PACKED_FILE ? *packed_queue_ : *regular_queue_;
+        queue.insert(due, {id, work});
+    }
+    pending_instance_cond_.notify_all();
+}
+
+void Recycler::enqueue_recycle_instance(const InstanceInfoPB& instance) {
+    const auto now = steady_clock::now();
+    enqueue_recycle_work(instance.instance_id(), RecycleWork::REGULAR, now);
+    if (instance.status() == InstanceInfoPB::NORMAL) {
+        enqueue_recycle_work(instance.instance_id(), RecycleWork::PACKED_FILE, now);
+    }
+}
+
 void Recycler::instance_scanner_callback() {
-    // sleep 60 seconds before scheduling for the launch procedure to complete:
-    // some bad hdfs connection may cause some log to stdout stderr
-    // which may pollute .out file and affect the script to check success
-    std::this_thread::sleep_for(
-            std::chrono::seconds(config::recycler_sleep_before_scheduling_seconds));
+    // Wait for startup before initializing any storage accessors.
+    {
+        std::unique_lock lock(mtx_);
+        notifier_.wait_for(lock, seconds(config::recycler_sleep_before_scheduling_seconds),
+                           [this] { return stopped(); });
+    }
     while (!stopped()) {
         if (config::enable_recycler) {
             std::vector<InstanceInfoPB> instances;
-            get_all_instances(txn_kv_.get(), instances);
-            // TODO(plat1ko): delete job recycle kv of non-existent instances
-            LOG(INFO) << "Recycler get instances: " << [&instances] {
-                std::stringstream ss;
-                for (auto& i : instances) ss << ' ' << i.instance_id();
-                return ss.str();
-            }();
-            if (!instances.empty()) {
-                // enqueue instances
-                std::lock_guard lock(mtx_);
-                for (auto& instance : instances) {
-                    if (filter_out_instance(instance.instance_id())) continue;
-                    auto [_, success] = pending_instance_set_.insert(instance.instance_id());
-                    // skip instance already in pending queue
-                    if (success) {
-                        pending_instance_queue_.push_back(std::move(instance));
+            if (get_all_instances(txn_kv_.get(), instances) == 0) {
+                for (const auto& instance : instances) {
+                    if (!filter_out_instance(instance.instance_id())) {
+                        enqueue_recycle_instance(instance);
                     }
                 }
-                pending_instance_cond_.notify_all();
             }
-        } else {
-            LOG(WARNING) << "Skip recycler since enable_recycler is false";
         }
+        std::unique_lock lock(mtx_);
+        notifier_.wait_for(lock, seconds(config::recycle_interval_seconds),
+                           [this] { return stopped(); });
+    }
+}
+
+void Recycler::recycle_callback(bool packed) {
+    auto& queue = packed ? *packed_queue_ : *regular_queue_;
+    while (true) {
+        PendingWork::Request request;
+        std::shared_ptr<ActiveWork> active;
+        std::string lease_key;
         {
             std::unique_lock lock(mtx_);
-            notifier_.wait_for(lock, std::chrono::seconds(config::recycle_interval_seconds),
-                               [&]() { return stopped(); });
+            while (!stopped()) {
+                if (queue.empty()) {
+                    pending_instance_cond_.wait(lock);
+                } else if (queue.first_due() > steady_clock::now()) {
+                    pending_instance_cond_.wait_until(lock, queue.first_due());
+                } else {
+                    break;
+                }
+            }
+            if (stopped()) {
+                return;
+            }
+
+            request = queue.pop();
+            if (!config::enable_recycler || filter_out_instance(request.first)) {
+                continue;
+            }
+            lease_key = recycler_lease_key(request.first, request.second);
+            if (active_work_.contains(lease_key)) {
+                queue.insert(steady_clock::now() + seconds(1), request);
+                continue;
+            }
+            active = std::make_shared<ActiveWork>();
+            active_work_.emplace(lease_key, active);
+        }
+        DORIS_CLOUD_DEFER {
+            {
+                std::lock_guard lock(mtx_);
+                active_work_.erase(lease_key);
+            }
+            notifier_.notify_all();
+            pending_instance_cond_.notify_all();
+        };
+
+        const auto& [id, work] = request;
+        const auto interval = seconds(config::recycle_interval_seconds);
+        const auto interval_ms = duration_cast<milliseconds>(interval).count();
+        RecyclerLease lease;
+        const auto claim =
+                acquire_recycler_lease(txn_kv_.get(), id, work, ip_port_, interval_ms, &lease);
+        if (claim == RecycleClaim::RETRY) {
+            enqueue_recycle_work(
+                    id, work, steady_clock::now() + std::clamp(interval, seconds(1), seconds(30)));
+        } else if (claim == RecycleClaim::ACQUIRED) {
+            const auto next_regular = steady_clock::now() + interval + milliseconds(1);
+            execute_recycle_work(active, std::move(lease));
+            if (work == RecycleWork::PACKED_FILE) {
+                enqueue_recycle_work(id, work, steady_clock::now() + interval);
+            } else {
+                enqueue_recycle_work(id, work, next_regular);
+            }
         }
     }
 }
 
-void Recycler::recycle_callback() {
-    while (!stopped()) {
-        InstanceInfoPB instance;
-        {
-            std::unique_lock lock(mtx_);
-            pending_instance_cond_.wait(
-                    lock, [&]() { return !pending_instance_queue_.empty() || stopped(); });
-            if (stopped()) {
-                return;
-            }
-            instance = std::move(pending_instance_queue_.front());
-            pending_instance_queue_.pop_front();
-            pending_instance_set_.erase(instance.instance_id());
-        }
-        auto& instance_id = instance.instance_id();
-        {
-            std::lock_guard lock(mtx_);
-            // skip instance in recycling
-            if (recycling_instance_map_.count(instance_id)) continue;
-        }
-        if (!config::enable_recycler) {
-            LOG(WARNING) << "Skip recycle instance_id=" << instance_id
-                         << " since enable_recycler is false";
-            continue;
-        }
-        auto instance_recycler = std::make_shared<InstanceRecycler>(
-                txn_kv_, instance, _thread_pool_group, txn_lazy_committer_);
+void Recycler::execute_recycle_work(const std::shared_ptr<ActiveWork>& active,
+                                    RecyclerLease lease) {
+    const auto instance = lease.instance;
+    const auto start_ms = lease.start_time_ms;
+    const auto work = lease.work;
+    const bool packed = work == RecycleWork::PACKED_FILE;
+    {
+        std::lock_guard lock(active->mutex);
+        active->lease = std::move(lease);
+    }
 
-        if (int r = instance_recycler->init(); r != 0) {
-            LOG(WARNING) << "failed to init instance recycler, instance_id=" << instance_id
-                         << " ret=" << r;
-            continue;
-        }
-        std::string recycle_job_key;
-        job_recycle_key({instance_id}, &recycle_job_key);
-        int ret = prepare_instance_recycle_job(txn_kv_.get(), recycle_job_key, instance_id,
-                                               ip_port_, config::recycle_interval_seconds * 1000);
-        if (ret != 0) { // Prepare failed
-            LOG(WARNING) << "failed to prepare recycle_job, instance_id=" << instance_id
-                         << " ret=" << ret;
-            continue;
-        } else {
-            std::lock_guard lock(mtx_);
-            recycling_instance_map_.emplace(instance_id, instance_recycler);
-        }
-        if (stopped()) return;
-        LOG_WARNING("begin to recycle instance").tag("instance_id", instance_id);
-        auto ctime_ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-        g_bvar_recycler_instance_recycle_start_ts.put({instance_id}, ctime_ms);
+    const auto& id = instance.instance_id();
+    if (!packed) {
+        g_bvar_recycler_instance_recycle_start_ts.put({id}, start_ms);
         g_bvar_recycler_instance_recycle_task_status.put({"submitted"}, 1);
-        ret = instance_recycler->do_recycle();
-        // If instance recycler has been aborted, don't finish this job
+    }
 
-        if (!instance_recycler->stopped()) {
-            finish_instance_recycle_job(txn_kv_.get(), recycle_job_key, instance_id, ip_port_,
-                                        ret == 0, ctime_ms);
+    bool success = false;
+    try {
+        auto worker = std::make_shared<InstanceRecycler>(txn_kv_, instance, _thread_pool_group,
+                                                         txn_lazy_committer_, work);
+        {
+            std::lock_guard lock(active->mutex);
+            active->worker = worker;
+            if (packed) {
+                worker->update_recycle_deadline(active->lease->packed_record.expiration_time_ms());
+            }
+            if (stopped() || active->stop_requested) {
+                worker->stop();
+            }
         }
-        if (instance_recycler->stopped() || ret != 0) {
+        if (!worker->stopped() && worker->init() == 0 && !worker->stopped()) {
+            const int result = packed ? worker->recycle_packed_files() : worker->do_recycle();
+            success = result == 0 && !worker->stopped();
+        }
+    } catch (const std::exception& error) {
+        LOG_WARNING("recycler worker failed").tag("instance_id", id).tag("error", error.what());
+    }
+
+    bool worker_stopped;
+    {
+        std::lock_guard lock(active->mutex);
+        active->exited = true;
+        worker_stopped = active->stop_requested || (active->worker && active->worker->stopped());
+        active->worker.reset();
+    }
+    // Packed work releases on exit so deletion does not have to wait for expiry.
+    if (packed || !worker_stopped) {
+        finish_instance_recycle_job(txn_kv_.get(), active->lease->key, id, ip_port_, success,
+                                    start_ms);
+    }
+
+    if (!packed) {
+        const auto end_ms = recycler_wall_time_ms();
+        g_bvar_recycler_instance_recycle_end_ts.put({id}, end_ms);
+        g_bvar_recycler_instance_last_round_recycle_duration.put({id}, end_ms - start_ms);
+        g_bvar_recycler_instance_next_ts.put({id},
+                                             start_ms + config::recycle_interval_seconds * 1000);
+        g_bvar_recycler_instance_recycle_task_status.put({"completed"}, 1);
+        if (success) {
+            g_bvar_recycler_instance_recycle_last_success_ts.put({id}, end_ms);
+        } else {
             g_bvar_recycler_instance_recycle_task_status.put({"error"}, 1);
         }
-        {
-            std::lock_guard lock(mtx_);
-            recycling_instance_map_.erase(instance_id);
-        }
-
-        auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-        auto elpased_ms = now - ctime_ms;
-        g_bvar_recycler_instance_recycle_end_ts.put({instance_id}, now);
-        g_bvar_recycler_instance_last_round_recycle_duration.put({instance_id}, elpased_ms);
-        g_bvar_recycler_instance_next_ts.put({instance_id},
-                                             now + config::recycle_interval_seconds * 1000);
-        g_bvar_recycler_instance_recycle_task_status.put({"completed"}, 1);
-        LOG(INFO) << "recycle instance done, "
-                  << "instance_id=" << instance_id << " ret=" << ret << " ctime_ms: " << ctime_ms
-                  << " now: " << now;
-
-        g_bvar_recycler_instance_recycle_last_success_ts.put({instance_id}, now);
-
-        LOG_WARNING("finish recycle instance")
-                .tag("instance_id", instance_id)
-                .tag("cost_ms", elpased_ms);
     }
 }
 
 void Recycler::lease_recycle_jobs() {
-    while (!stopped()) {
-        std::vector<std::string> instances;
-        instances.reserve(recycling_instance_map_.size());
+    while (true) {
+        std::vector<std::shared_ptr<ActiveWork>> jobs;
         {
             std::lock_guard lock(mtx_);
-            for (auto& [id, _] : recycling_instance_map_) {
-                instances.push_back(id);
+            if (stopped() && active_work_.empty()) {
+                return;
+            }
+            for (const auto& [_, active] : active_work_) {
+                jobs.push_back(active);
             }
         }
-        for (auto& i : instances) {
-            std::string recycle_job_key;
-            job_recycle_key({i}, &recycle_job_key);
-            int ret = lease_instance_recycle_job(txn_kv_.get(), recycle_job_key, i, ip_port_);
-            if (ret == 1) {
-                std::lock_guard lock(mtx_);
-                if (auto it = recycling_instance_map_.find(i);
-                    it != recycling_instance_map_.end()) {
-                    it->second->stop();
+        for (const auto& active : jobs) {
+            std::lock_guard lock(active->mutex);
+            if (!active->lease || active->exited) {
+                continue;
+            }
+            auto& lease = *active->lease;
+            if (lease.work != RecycleWork::PACKED_FILE) {
+                if (lease_instance_recycle_job(txn_kv_.get(), lease.key,
+                                               lease.instance.instance_id(), ip_port_) == 1) {
+                    active->request_stop();
                 }
+                continue;
+            }
+            const auto result = renew_packed_recycle_lease(txn_kv_.get(), &lease);
+            const auto deadline = lease.packed_record.expiration_time_ms();
+            if (active->worker) {
+                active->worker->update_recycle_deadline(deadline);
+            }
+            if (result == RecycleRenewal::STOP || recycler_wall_time_ms() >= deadline) {
+                active->request_stop();
             }
         }
-        {
-            std::unique_lock lock(mtx_);
-            notifier_.wait_for(lock,
-                               std::chrono::milliseconds(config::recycle_job_lease_expired_ms / 3),
-                               [&]() { return stopped(); });
-        }
+        std::unique_lock lock(mtx_);
+        notifier_.wait_for(lock,
+                           milliseconds(std::max(1, config::recycle_job_lease_expired_ms / 3)),
+                           [this] { return stopped() && active_work_.empty(); });
     }
 }
 
 void Recycler::check_recycle_tasks() {
     while (!stopped()) {
-        std::unordered_map<std::string, std::shared_ptr<InstanceRecycler>> recycling_instance_map;
+        std::vector<std::shared_ptr<ActiveWork>> jobs;
         {
             std::lock_guard lock(mtx_);
-            recycling_instance_map = recycling_instance_map_;
+            for (const auto& [_, active] : active_work_) {
+                jobs.push_back(active);
+            }
         }
-        for (auto& entry : recycling_instance_map) {
-            entry.second->check_recycle_tasks();
+        for (const auto& active : jobs) {
+            std::shared_ptr<InstanceRecycler> worker;
+            {
+                std::lock_guard lock(active->mutex);
+                worker = active->worker;
+            }
+            if (worker) {
+                worker->check_recycle_tasks();
+            }
         }
-
         std::unique_lock lock(mtx_);
-        notifier_.wait_for(lock, std::chrono::seconds(config::check_recycle_task_interval_seconds),
-                           [&]() { return stopped(); });
+        notifier_.wait_for(lock, seconds(config::check_recycle_task_interval_seconds),
+                           [this] { return stopped(); });
     }
 }
 
@@ -531,6 +645,10 @@ int Recycler::start(brpc::Server* server) {
         workers_.emplace_back([this] { recycle_callback(); });
     }
 
+    for (int i = 0; i < std::min(config::recycle_concurrency, 2); ++i) {
+        workers_.emplace_back([this] { recycle_callback(true); });
+    }
+
     workers_.emplace_back(std::mem_fn(&Recycler::lease_recycle_jobs), this);
     workers_.emplace_back(std::mem_fn(&Recycler::check_recycle_tasks), this);
 
@@ -558,14 +676,19 @@ int Recycler::start(brpc::Server* server) {
 }
 
 void Recycler::stop() {
-    stopped_ = true;
-    notifier_.notify_all();
-    pending_instance_cond_.notify_all();
+    std::vector<std::shared_ptr<ActiveWork>> jobs;
     {
         std::lock_guard lock(mtx_);
-        for (auto& [_, recycler] : recycling_instance_map_) {
-            recycler->stop();
+        stopped_ = true;
+        for (const auto& [_, active] : active_work_) {
+            jobs.push_back(active);
         }
+    }
+    notifier_.notify_all();
+    pending_instance_cond_.notify_all();
+    for (const auto& active : jobs) {
+        std::lock_guard lock(active->mutex);
+        active->request_stop();
     }
     for (auto& w : workers_) {
         if (w.joinable()) w.join();
@@ -676,7 +799,8 @@ private:
 
 InstanceRecycler::InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const InstanceInfoPB& instance,
                                    RecyclerThreadPoolGroup thread_pool_group,
-                                   std::shared_ptr<TxnLazyCommitter> txn_lazy_committer)
+                                   std::shared_ptr<TxnLazyCommitter> txn_lazy_committer,
+                                   RecycleWork work)
         : txn_kv_(std::move(txn_kv)),
           instance_id_(instance.instance_id()),
           instance_info_(instance),
@@ -685,6 +809,10 @@ InstanceRecycler::InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const Instance
           txn_lazy_committer_(std::move(txn_lazy_committer)),
           delete_bitmap_lock_white_list_(std::make_shared<DeleteBitmapLockWhiteList>()),
           resource_mgr_(std::make_shared<ResourceManager>(txn_kv_)) {
+    // Packed sweeps use their instance metadata and storage accessors only.
+    if (work == RecycleWork::PACKED_FILE) {
+        return;
+    }
     delete_bitmap_lock_white_list_->init();
     resource_mgr_->init();
 
@@ -879,8 +1007,6 @@ int InstanceRecycler::do_recycle() {
                 .add(task_wrapper(
                         [this]() -> int { return InstanceRecycler::recycle_tmp_rowsets(); }))
                 .add(task_wrapper([this]() -> int { return InstanceRecycler::recycle_rowsets(); }))
-                .add(task_wrapper(
-                        [this]() -> int { return InstanceRecycler::recycle_packed_files(); }))
                 .add(task_wrapper(
                         [this]() { return InstanceRecycler::abort_timeout_txn(); },
                         [this]() { return InstanceRecycler::recycle_expired_txn_label(); }))
@@ -1122,6 +1248,7 @@ int InstanceRecycler::recycle_deleted_instance_metadata() {
     std::string start_job_tablet_key = job_tablet_key({instance_id_, 0, 0, 0, 0});
     std::string end_job_tablet_key = job_tablet_key({instance_id_, INT64_MAX, 0, 0, 0});
     txn->remove(start_job_tablet_key, end_job_tablet_key);
+    txn->remove(recycler_lease_key(instance_id_, RecycleWork::PACKED_FILE));
     StorageVaultKeyInfo key_info0 {instance_id_, ""};
     StorageVaultKeyInfo key_info1 {instance_id_, "\xff"};
     std::string start_vault_key = storage_vault_key(key_info0);
@@ -1696,6 +1823,9 @@ int InstanceRecycler::process_single_packed_file(const std::string& packed_key,
                 .tag("instance_id", instance_id_)
                 .tag("packed_file_path", packed_file_path)
                 .tag("resource_id", packed_info.resource_id());
+        return -1;
+    }
+    if (stopped()) {
         return -1;
     }
     int del_ret = accessor->delete_file(packed_file_path);
@@ -4473,6 +4603,9 @@ int InstanceRecycler::delete_packed_file_and_kv(const std::string& packed_file_p
         return -1;
     }
 
+    if (stopped()) {
+        return -1;
+    }
     int del_ret = accessor->delete_file(packed_file_path);
     if (del_ret != 0 && del_ret != 1) {
         LOG_WARNING("failed to delete packed file")
@@ -4979,6 +5112,7 @@ bool InstanceRecycler::decode_packed_file_key(std::string_view key, std::string*
 }
 
 int InstanceRecycler::recycle_packed_files() {
+    TEST_SYNC_POINT("recycle_packed_files.begin");
     const std::string task_name = "recycle_packed_files";
     auto start_tp = steady_clock::now();
     int64_t start_time = duration_cast<seconds>(start_tp.time_since_epoch()).count();

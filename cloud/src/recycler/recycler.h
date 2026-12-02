@@ -21,6 +21,7 @@
 #include <glog/logging.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -40,6 +41,7 @@
 #include "meta-service/delete_bitmap_lock_white_list.h"
 #include "meta-service/txn_lazy_committer.h"
 #include "meta-store/versionstamp.h"
+#include "recycler/recycler_schedule.h"
 #include "recycler/snapshot_chain_compactor.h"
 #include "recycler/snapshot_data_migrator.h"
 #include "recycler/storage_vault_accessor.h"
@@ -99,7 +101,13 @@ public:
     const std::shared_ptr<SnapshotManager>& snapshot_manager() const { return snapshot_manager_; }
 
 private:
-    void recycle_callback();
+    struct PendingWork;
+    struct ActiveWork;
+    void recycle_callback(bool packed = false);
+    void enqueue_recycle_work(const std::string& id, RecycleWork work,
+                              std::chrono::steady_clock::time_point due);
+    void enqueue_recycle_instance(const InstanceInfoPB& instance);
+    void execute_recycle_work(const std::shared_ptr<ActiveWork>& active, RecyclerLease lease);
 
     void instance_scanner_callback();
 
@@ -118,9 +126,9 @@ private:
     std::mutex mtx_;
     // notify recycle workers
     std::condition_variable pending_instance_cond_;
-    std::deque<InstanceInfoPB> pending_instance_queue_;
-    std::unordered_set<std::string> pending_instance_set_;
-    std::unordered_map<std::string, std::shared_ptr<InstanceRecycler>> recycling_instance_map_;
+    std::unique_ptr<PendingWork> regular_queue_;
+    std::unique_ptr<PendingWork> packed_queue_;
+    std::unordered_map<std::string, std::shared_ptr<ActiveWork>> active_work_;
     // notify instance scanner and lease thread
     std::condition_variable notifier_;
 
@@ -306,7 +314,8 @@ public:
 
     explicit InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const InstanceInfoPB& instance,
                               RecyclerThreadPoolGroup thread_pool_group,
-                              std::shared_ptr<TxnLazyCommitter> txn_lazy_committer);
+                              std::shared_ptr<TxnLazyCommitter> txn_lazy_committer,
+                              RecycleWork work = RecycleWork::REGULAR);
     ~InstanceRecycler();
 
     std::string_view instance_id() const { return instance_id_; }
@@ -316,7 +325,16 @@ public:
     int init();
 
     void stop() { stopped_.store(true, std::memory_order_release); }
-    bool stopped() const { return stopped_.load(std::memory_order_acquire); }
+    void update_recycle_deadline(int64_t deadline_ms) {
+        recycle_deadline_ms_.store(deadline_ms, std::memory_order_release);
+    }
+    bool stopped() const {
+        if (stopped_.load(std::memory_order_acquire)) {
+            return true;
+        }
+        const auto deadline = recycle_deadline_ms_.load(std::memory_order_acquire);
+        return deadline != 0 && recycler_wall_time_ms() >= deadline;
+    }
 
     // returns 0 for success otherwise error
     int do_recycle();
@@ -703,6 +721,7 @@ private:
 
 private:
     std::atomic_bool stopped_ {false};
+    std::atomic<int64_t> recycle_deadline_ms_ {0};
     std::shared_ptr<TxnKv> txn_kv_;
     std::string instance_id_;
     InstanceInfoPB instance_info_;

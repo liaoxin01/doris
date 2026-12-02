@@ -502,6 +502,12 @@ void job_recycle_key(const JobRecycleKeyInfo& in, std::string* out) {
     encode_bytes("recycle", out); // "recycle"
 }
 
+std::string job_recycle_task_key(const std::string& instance_id, std::string_view group) {
+    auto key = job_recycle_key({instance_id});
+    encode_bytes(group, &key);
+    return key;
+}
+
 void job_check_key(const JobRecycleKeyInfo& in, std::string* out) {
     encode_prefix(in, out);     // 0x01 "job" ${instance_id}
     encode_bytes("check", out); // "check"

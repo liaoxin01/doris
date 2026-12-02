@@ -344,17 +344,8 @@ void RecyclerServiceImpl::recycle_instance(const brpc::Controller& ctrl,
         }
         instances.push_back(std::move(instance));
     }
-    {
-        std::lock_guard lock(recycler_->mtx_);
-        for (auto& i : instances) {
-            auto [_, success] = recycler_->pending_instance_set_.insert(i.instance_id());
-            // skip instance already in pending queue
-            if (success) {
-                // TODO(plat1ko): Support high priority
-                recycler_->pending_instance_queue_.push_back(std::move(i));
-            }
-        }
-        recycler_->pending_instance_cond_.notify_all();
+    for (const auto& instance : instances) {
+        recycler_->enqueue_recycle_instance(instance);
     }
 }
 

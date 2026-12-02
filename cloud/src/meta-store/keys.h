@@ -474,6 +474,7 @@ void job_restore_rowset_key(const JobRestoreRowsetKeyInfo& in, std::string* out)
 static inline std::string job_restore_rowset_key(const JobRestoreRowsetKeyInfo& in) { std::string s; job_restore_rowset_key(in, &s); return s; }
 
 void job_recycle_key(const JobRecycleKeyInfo& in, std::string* out);
+std::string job_recycle_task_key(const std::string& instance_id, std::string_view group);
 void job_check_key(const JobRecycleKeyInfo& in, std::string* out);
 void job_snapshot_data_migrator_key(const JobSnapshotDataMigratorKeyInfo& in, std::string* out);
 void job_snapshot_chain_compactor_key(const JobSnapshotChainCompactorKeyInfo& in, std::string* out);

@@ -72,17 +72,27 @@ int get_all_instances(TxnKv* txn_kv, std::vector<InstanceInfoPB>& res) {
     return 0;
 }
 
+bool is_recycle_job_active(const JobRecyclePB& job, int64_t now_ms) {
+    return job.status() == JobRecyclePB::BUSY && now_ms < job.expiration_time_ms();
+}
+
 int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
                                  const std::string& instance_id, const std::string& ip_port,
                                  int64_t interval_ms) {
-    std::string val;
     std::unique_ptr<Transaction> txn;
     TxnErrorCode err = txn_kv->create_txn(&txn);
     if (err != TxnErrorCode::TXN_OK) {
         LOG(WARNING) << "failed to create txn";
         return -1;
     }
-    err = txn->get(key, &val);
+    return prepare_instance_recycle_job(txn.get(), key, instance_id, ip_port, interval_ms);
+}
+
+int prepare_instance_recycle_job(Transaction* txn, std::string_view key,
+                                 const std::string& instance_id, const std::string& ip_port,
+                                 int64_t interval_ms) {
+    std::string val;
+    auto err = txn->get(key, &val);
     if (err != TxnErrorCode::TXN_OK && err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
         LOG(WARNING) << "failed to get kv, err=" << err << " key=" << hex(key);
         return -1;
@@ -98,13 +108,11 @@ int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
             return true;
         }
         DCHECK(job_info.instance_id() == instance_id);
-        if (job_info.status() == JobRecyclePB::BUSY) {
-            if (now < job_info.expiration_time_ms()) {
-                LOG(INFO) << "job is busy. host=" << job_info.ip_port()
-                          << " expiration=" << job_info.expiration_time_ms()
-                          << " instance=" << instance_id;
-                return false;
-            }
+        if (is_recycle_job_active(job_info, now)) {
+            LOG(INFO) << "job is busy. host=" << job_info.ip_port()
+                      << " expiration=" << job_info.expiration_time_ms()
+                      << " instance=" << instance_id;
+            return false;
         }
 
         bool finish_expired = now - job_info.last_ctime_ms() > interval_ms;

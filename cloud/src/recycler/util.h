@@ -35,6 +35,7 @@ namespace doris::cloud {
     };
 
 class TxnKv;
+class Transaction;
 
 /**
  * Get all instances, include DELETED instance
@@ -42,11 +43,18 @@ class TxnKv;
  */
 int get_all_instances(TxnKv* txn_kv, std::vector<InstanceInfoPB>& res);
 
+bool is_recycle_job_active(const JobRecyclePB& job, int64_t now_ms);
+
 /**
  *
  * @return 0 for success
  */
 int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
+                                 const std::string& instance_id, const std::string& ip_port,
+                                 int64_t interval_ms);
+
+// Commits the claim in the supplied transaction, including any admission reads.
+int prepare_instance_recycle_job(Transaction* txn, std::string_view key,
                                  const std::string& instance_id, const std::string& ip_port,
                                  int64_t interval_ms);
 

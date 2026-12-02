@@ -61,6 +61,7 @@
 #include "rate-limiter/rate_limiter.h"
 #include "recycler/checker.h"
 #include "recycler/recycler.cpp"
+#include "recycler/recycler_schedule.h"
 #include "recycler/recycler_service.h"
 #include "recycler/storage_vault_accessor.h"
 #include "recycler/util.h"
@@ -5219,6 +5220,251 @@ TEST(RecyclerTest, multi_recycler) {
                   << std::endl;
     }
     EXPECT_EQ(count, 10);
+}
+
+TEST(RecyclerTest, multi_node_regular_takes_over_expired_legacy_lease) {
+    auto kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(0, kv->init());
+    const std::string id = "regular_takes_over_expired_legacy_lease";
+    InstanceInfoPB instance;
+    instance.set_instance_id(id);
+    instance.set_status(InstanceInfoPB::NORMAL);
+    put_instance_info(kv.get(), instance);
+
+    const auto key = job_recycle_key({id});
+    ASSERT_EQ(0, prepare_instance_recycle_job(kv.get(), key, id, "legacy:1", 0));
+    RecyclerLease regular;
+    EXPECT_EQ(RecycleClaim::RETRY,
+              acquire_recycler_lease(kv.get(), id, RecycleWork::REGULAR, "new:1", 0, &regular));
+
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(TxnErrorCode::TXN_OK, kv->create_txn(&txn));
+    std::string value;
+    ASSERT_EQ(TxnErrorCode::TXN_OK, txn->get(key, &value));
+    JobRecyclePB job;
+    ASSERT_TRUE(job.ParseFromString(value));
+    job.set_expiration_time_ms(1);
+    job.set_last_ctime_ms(recycler_wall_time_ms());
+    txn->put(key, job.SerializeAsString());
+    ASSERT_EQ(TxnErrorCode::TXN_OK, txn->commit());
+    EXPECT_EQ(RecycleClaim::RETRY, acquire_recycler_lease(kv.get(), id, RecycleWork::REGULAR,
+                                                          "new:1", INT64_MAX, &regular));
+
+    ASSERT_EQ(TxnErrorCode::TXN_OK, kv->create_txn(&txn));
+    job.set_last_ctime_ms(1);
+    txn->put(key, job.SerializeAsString());
+    ASSERT_EQ(TxnErrorCode::TXN_OK, txn->commit());
+    ASSERT_EQ(RecycleClaim::ACQUIRED,
+              acquire_recycler_lease(kv.get(), id, RecycleWork::REGULAR, "new:1", 0, &regular));
+    EXPECT_EQ(key, regular.key);
+    EXPECT_EQ(1, prepare_instance_recycle_job(kv.get(), key, id, "legacy:1", 0));
+
+    ASSERT_EQ(TxnErrorCode::TXN_OK, kv->create_txn(&txn));
+    ASSERT_EQ(TxnErrorCode::TXN_OK, txn->get(key, &value));
+    ASSERT_TRUE(job.ParseFromString(value));
+    EXPECT_EQ("new:1", job.ip_port());
+    EXPECT_EQ(JobRecyclePB::BUSY, job.status());
+}
+
+TEST(RecyclerTest, multi_node_delete_waits_only_for_active_packed_lease) {
+    auto kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(0, kv->init());
+    const std::string id = "delete_waits_only_for_active_packed_lease";
+    InstanceInfoPB instance;
+    instance.set_instance_id(id);
+    instance.set_status(InstanceInfoPB::NORMAL);
+    put_instance_info(kv.get(), instance);
+
+    RecyclerLease regular, packed, cleanup;
+    ASSERT_EQ(RecycleClaim::ACQUIRED,
+              acquire_recycler_lease(kv.get(), id, RecycleWork::REGULAR, "A:1", 0, &regular));
+    ASSERT_EQ(RecycleClaim::ACQUIRED,
+              acquire_recycler_lease(kv.get(), id, RecycleWork::PACKED_FILE, "B:1", 0, &packed));
+    EXPECT_NE(regular.key, packed.key);
+    finish_instance_recycle_job(kv.get(), regular.key, id, "A:1", true, 1);
+
+    instance.set_status(InstanceInfoPB::DELETED);
+    put_instance_info(kv.get(), instance);
+    EXPECT_EQ(RecycleRenewal::STOP, renew_packed_recycle_lease(kv.get(), &packed));
+    EXPECT_EQ(RecycleClaim::SKIP,
+              acquire_recycler_lease(kv.get(), id, RecycleWork::PACKED_FILE, "C:1", 0, &cleanup));
+    EXPECT_EQ(RecycleClaim::RETRY,
+              acquire_recycler_lease(kv.get(), id, RecycleWork::REGULAR, "C:1", 0, &cleanup));
+
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(TxnErrorCode::TXN_OK, kv->create_txn(&txn));
+    packed.packed_record.set_expiration_time_ms(1);
+    txn->put(packed.key, packed.packed_record.SerializeAsString());
+    ASSERT_EQ(TxnErrorCode::TXN_OK, txn->commit());
+    ASSERT_EQ(RecycleClaim::ACQUIRED,
+              acquire_recycler_lease(kv.get(), id, RecycleWork::REGULAR, "C:1", 0, &cleanup));
+    EXPECT_EQ(InstanceInfoPB::DELETED, cleanup.instance.status());
+    EXPECT_EQ(RecycleClaim::SKIP,
+              acquire_recycler_lease(kv.get(), id, RecycleWork::PACKED_FILE, "C:1", 0, &packed));
+}
+
+TEST(RecyclerTest, multi_node_takes_over_expired_packed_lease) {
+    auto kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(0, kv->init());
+    const std::string id = "takes_over_expired_packed_lease";
+    InstanceInfoPB instance;
+    instance.set_instance_id(id);
+    instance.set_status(InstanceInfoPB::NORMAL);
+    put_instance_info(kv.get(), instance);
+
+    RecyclerLease packed, next;
+    ASSERT_EQ(RecycleClaim::ACQUIRED,
+              acquire_recycler_lease(kv.get(), id, RecycleWork::PACKED_FILE, "A:1", 0, &packed));
+    EXPECT_EQ(RecycleClaim::RETRY,
+              acquire_recycler_lease(kv.get(), id, RecycleWork::PACKED_FILE, "B:1", 0, &next));
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(TxnErrorCode::TXN_OK, kv->create_txn(&txn));
+    packed.packed_record.set_expiration_time_ms(1);
+    txn->put(packed.key, packed.packed_record.SerializeAsString());
+    ASSERT_EQ(TxnErrorCode::TXN_OK, txn->commit());
+    EXPECT_EQ(RecycleRenewal::STOP, renew_packed_recycle_lease(kv.get(), &packed));
+    ASSERT_EQ(RecycleClaim::ACQUIRED,
+              acquire_recycler_lease(kv.get(), id, RecycleWork::PACKED_FILE, "B:1", 0, &next));
+    EXPECT_EQ("B:1", next.packed_record.ip_port());
+    EXPECT_EQ(RecycleRenewal::STOP, renew_packed_recycle_lease(kv.get(), &packed));
+    finish_instance_recycle_job(kv.get(), packed.key, id, "A:1", false, packed.start_time_ms);
+    EXPECT_EQ(RecycleRenewal::CONTINUE, renew_packed_recycle_lease(kv.get(), &next));
+}
+
+TEST(RecyclerTest, multi_node_claim_conflicts_with_instance_drop) {
+    auto kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(0, kv->init());
+    const std::string id = "multi_node_claim_drop_race";
+    InstanceInfoPB instance;
+    instance.set_instance_id(id);
+    instance.set_status(InstanceInfoPB::NORMAL);
+    put_instance_info(kv.get(), instance);
+
+    std::promise<void> reached;
+    std::promise<void> proceed;
+    auto allowed = proceed.get_future();
+    auto* points = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    points->set_call_back(
+            "acquire_recycler_lease.before_commit",
+            [&](auto&&) {
+                reached.set_value();
+                allowed.wait();
+            },
+            &guard);
+    points->enable_processing();
+    DORIS_CLOUD_DEFER {
+        points->disable_processing();
+    };
+    auto claim = std::async(std::launch::async, [&] {
+        RecyclerLease lease;
+        return acquire_recycler_lease(kv.get(), id, RecycleWork::PACKED_FILE, "A:1", 0, &lease);
+    });
+    bool released = false;
+    DORIS_CLOUD_DEFER {
+        if (!released) {
+            proceed.set_value();
+        }
+    };
+    ASSERT_EQ(std::future_status::ready, reached.get_future().wait_for(std::chrono::seconds(5)));
+    instance.set_status(InstanceInfoPB::DELETED);
+    put_instance_info(kv.get(), instance);
+    proceed.set_value();
+    released = true;
+    EXPECT_EQ(RecycleClaim::RETRY, claim.get());
+}
+
+TEST(RecyclerTest, multi_node_pack_does_not_block_regular_worker) {
+    const auto saved_interval = config::recycle_interval_seconds;
+    const auto saved_ttl = config::recycle_job_lease_expired_ms;
+    config::recycle_interval_seconds = 1;
+    config::recycle_job_lease_expired_ms = 800;
+    DORIS_CLOUD_DEFER {
+        config::recycle_interval_seconds = saved_interval;
+        config::recycle_job_lease_expired_ms = saved_ttl;
+    };
+    auto kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(0, kv->init());
+    const std::string id = "multi_node_actual_workers";
+    InstanceInfoPB instance;
+    instance.set_instance_id(id);
+    instance.set_status(InstanceInfoPB::NORMAL);
+    put_instance_info(kv.get(), instance);
+
+    std::promise<void> packed_started;
+    std::promise<void> unblock_pack;
+    auto pack_released = unblock_pack.get_future();
+    std::promise<void> second_regular;
+    std::atomic_int regular_calls = 0;
+    std::atomic_int packed_calls = 0;
+    std::atomic_int resource_manager_inits = 0;
+    auto* sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard packed_guard, regular_guard, resource_manager_guard;
+    sp->set_call_back(
+            "ResourceManager:init:limit", [&](auto&&) { ++resource_manager_inits; },
+            &resource_manager_guard);
+    sp->set_call_back(
+            "recycle_packed_files.begin",
+            [&](auto&&) {
+                if (++packed_calls == 1) {
+                    packed_started.set_value();
+                    pack_released.wait();
+                }
+            },
+            &packed_guard);
+    sp->set_call_back(
+            "InstanceRecycler.do_recycle",
+            [&](auto&&) {
+                if (++regular_calls == 2) {
+                    second_regular.set_value();
+                }
+            },
+            &regular_guard);
+    sp->enable_processing();
+    DORIS_CLOUD_DEFER {
+        sp->disable_processing();
+    };
+
+    Recycler a(kv), b(kv);
+    a.ip_port_ = "A:1";
+    b.ip_port_ = "B:1";
+    a.enqueue_recycle_work(id, RecycleWork::REGULAR, std::chrono::steady_clock::now());
+    b.enqueue_recycle_work(id, RecycleWork::PACKED_FILE, std::chrono::steady_clock::now());
+    bool released = false;
+    DORIS_CLOUD_DEFER {
+        if (!released) {
+            unblock_pack.set_value();
+        }
+        a.stop();
+        b.stop();
+    };
+
+    b.workers_.emplace_back([&] { b.recycle_callback(true); });
+    b.workers_.emplace_back([&] { b.lease_recycle_jobs(); });
+    ASSERT_EQ(std::future_status::ready,
+              packed_started.get_future().wait_for(std::chrono::seconds(5)));
+    EXPECT_EQ(0, resource_manager_inits.load());
+    a.workers_.emplace_back([&] { a.recycle_callback(false); });
+    a.workers_.emplace_back([&] { a.lease_recycle_jobs(); });
+    ASSERT_EQ(std::future_status::ready,
+              second_regular.get_future().wait_for(std::chrono::seconds(5)));
+    EXPECT_GT(resource_manager_inits.load(), 0);
+    EXPECT_EQ(1, packed_calls.load());
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(TxnErrorCode::TXN_OK, kv->create_txn(&txn));
+    std::string value;
+    ASSERT_EQ(TxnErrorCode::TXN_OK,
+              txn->get(recycler_lease_key(id, RecycleWork::PACKED_FILE), &value));
+    JobRecyclePB stored;
+    ASSERT_TRUE(stored.ParseFromString(value));
+    EXPECT_EQ("B:1", stored.ip_port());
+    EXPECT_GT(stored.expiration_time_ms(), recycler_wall_time_ms());
+    EXPECT_EQ(JobRecyclePB::BUSY, stored.status());
+
+    unblock_pack.set_value();
+    released = true;
+    a.stop();
+    b.stop();
 }
 
 TEST(RecyclerTest, safe_exit) {
@@ -12423,7 +12669,7 @@ TEST(RecyclerTest, enable_recycler_skip_instance_scanner) {
     recycler.notifier_.notify_all();
     t.join();
 
-    EXPECT_TRUE(recycler.pending_instance_queue_.empty());
+    EXPECT_TRUE(recycler.regular_queue_->empty());
 }
 
 TEST(RecyclerTest, enable_recycler_skip_recycle_callback) {
@@ -12440,8 +12686,8 @@ TEST(RecyclerTest, enable_recycler_skip_recycle_callback) {
 
     InstanceInfoPB instance;
     instance.set_instance_id("test_instance");
-    recycler.pending_instance_queue_.push_back(instance);
-    recycler.pending_instance_set_.insert("test_instance");
+    recycler.enqueue_recycle_work(instance.instance_id(), RecycleWork::REGULAR,
+                                  std::chrono::steady_clock::now());
 
     std::thread t([&]() { recycler.recycle_callback(); });
 
@@ -12453,18 +12699,16 @@ TEST(RecyclerTest, enable_recycler_skip_recycle_callback) {
     while (true) {
         {
             std::lock_guard lock(recycler.mtx_);
-            if (recycler.pending_instance_queue_.empty()) break;
+            if (recycler.regular_queue_->empty()) break;
         }
         std::this_thread::yield();
     }
 
-    recycler.stopped_ = true;
-    recycler.pending_instance_cond_.notify_all();
+    recycler.stop();
     t.join();
 
-    EXPECT_TRUE(recycler.pending_instance_queue_.empty());
-    EXPECT_TRUE(recycler.pending_instance_set_.empty());
-    EXPECT_TRUE(recycler.recycling_instance_map_.empty());
+    EXPECT_TRUE(recycler.regular_queue_->empty());
+    EXPECT_TRUE(recycler.active_work_.empty());
 }
 
 TEST(RecyclerTest, RecycleInstanceFilterReadsConfigDynamically) {
